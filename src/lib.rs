@@ -962,6 +962,9 @@ pub enum Verdict {
     Regressed,
     /// `init`: the sign-in was refused or the token was refused for setup.
     Refused,
+    /// `coverage upload --expect-format`: Proofline recorded a report it read
+    /// as another format.
+    UnexpectedFormat,
 }
 
 impl Cli {
@@ -1416,8 +1419,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Coverage(coverage::Command::Upload(args)) => {
             let request = coverage::request(&args).await?;
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            coverage::upload(&api, &args, &request).await?;
-            Ok(Verdict::Done)
+            coverage::upload(&api, &args, &request).await
         }
         Command::PostgresCatalog(postgres_catalog::Command::Capture(args)) => {
             postgres_catalog::capture_command(&args).await?;
@@ -3070,7 +3072,8 @@ async fn show(
                 | Verdict::NotComplete
                 | Verdict::Blocked
                 | Verdict::Regressed
-                | Verdict::Refused => {}
+                | Verdict::Refused
+                | Verdict::UnexpectedFormat => {}
             }
             return Ok(verdict);
         }
@@ -3422,7 +3425,8 @@ fn say_ci_ending(
             | Verdict::NotComplete
             | Verdict::Blocked
             | Verdict::Regressed
-            | Verdict::Refused => {}
+            | Verdict::Refused
+            | Verdict::UnexpectedFormat => {}
         },
         Some(ended) => say_not_complete(ended, style),
     }

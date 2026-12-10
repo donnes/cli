@@ -66,8 +66,14 @@ fn main() -> ExitCode {
         // `--fail-on`: the review is complete and a finding reaches the
         // caller's threshold. `ci deploy`: a deploy failed or a check
         // recorded a regression.
-        // `init`: the sign-in was refused.
-        Ok(Verdict::ThresholdReached | Verdict::Regressed | Verdict::Refused) => ExitCode::from(3),
+        // `init`: the sign-in was refused. `coverage upload --expect-format`:
+        // a recorded report was read as a format the caller did not expect.
+        Ok(
+            Verdict::ThresholdReached
+            | Verdict::Regressed
+            | Verdict::Refused
+            | Verdict::UnexpectedFormat,
+        ) => ExitCode::from(3),
         Ok(Verdict::Blocked) => ExitCode::FAILURE,
         Err(error) => {
             let (what, hint) = proofline_cli::present(&error);

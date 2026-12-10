@@ -172,6 +172,127 @@ async fn coverage_upload_rejects_ambiguous_and_oversized_files_before_http() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("larger than 30 MiB"));
 }
 
+#[tokio::test]
+async fn coverage_upload_names_the_format_each_report_was_read_as() {
+    let receipt = coverage_receipt(&["LCOV", "COBERTURA"]);
+    let output = upload_two_reports(&receipt, &[]).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "Coverage report {SELECTED_REVIEW}: 1 of 2 instrumented lines covered; tested commit {}.\n  \
+             packages/a/lcov.info read as LCOV\n  \
+             packages/b/coverage.xml read as COBERTURA\n",
+            "a".repeat(40)
+        )
+    );
+}
+
+#[tokio::test]
+async fn coverage_upload_passes_when_every_report_has_an_expected_format() {
+    for (formats, expected) in [
+        (["GO_PROFILE", "GO_PROFILE"], &["GO_PROFILE"][..]),
+        (["LCOV", "COBERTURA"], &["COBERTURA", "LCOV"][..]),
+    ] {
+        let mut args = Vec::new();
+        for format in expected {
+            args.extend(["--expect-format", format]);
+        }
+        let output = upload_two_reports(&coverage_receipt(&formats), &args).await;
+        assert!(
+            output.status.success(),
+            "{expected:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{expected:?}");
+    }
+}
+
+#[tokio::test]
+async fn coverage_upload_names_each_report_read_as_an_unexpected_format() {
+    let receipt = coverage_receipt(&["LCOV", "COBERTURA"]);
+    let output = upload_two_reports(
+        &receipt,
+        &["--expect-format", "LCOV", "--expect-format", "JACOCO"],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("packages/b/coverage.xml was read as COBERTURA, not LCOV or JACOCO"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("packages/a/lcov.info"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "already recorded as coverage report {SELECTED_REVIEW}"
+        )),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn coverage_upload_json_prints_the_receipt_unchanged() {
+    let receipt = coverage_receipt(&["LCOV", "COBERTURA"]);
+    for (expect, code) in [(&[][..], 0), (&["--expect-format", "JACOCO"][..], 3)] {
+        let args = [&["--json"][..], expect].concat();
+        let output = upload_two_reports(&receipt, &args).await;
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), receipt);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.contains("packages/a/lcov.info was read as LCOV, not JACOCO")
+                && stderr.contains("packages/b/coverage.xml was read as COBERTURA, not JACOCO"),
+            code == 3,
+            "{stderr}"
+        );
+    }
+}
+
+fn coverage_receipt(formats: &[&str]) -> Value {
+    json!({ "report_id": SELECTED_REVIEW, "tested_sha": "a".repeat(40), "created": true,
+        "formats": formats, "instrumented_lines": 2, "covered_lines": 1 })
+}
+
+async fn upload_two_reports(receipt: &Value, args: &[&str]) -> std::process::Output {
+    let directory = tempfile::tempdir().unwrap();
+    for path in ["packages/a/lcov.info", "packages/b/coverage.xml"] {
+        let path = directory.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "SF:lib.rs\nDA:1,1\nend_of_record\n").unwrap();
+    }
+    let receipt = receipt.clone();
+    let app = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/coverage-reports"),
+        post(move || async move { (StatusCode::CREATED, Json(receipt)) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let sha = "a".repeat(40);
+    let upload = [
+        "coverage",
+        "upload",
+        "--repository-id",
+        REPOSITORY,
+        "--commit",
+        &sha,
+        "--report",
+        "packages/a/lcov.info",
+        "--report",
+        "packages/b/coverage.xml",
+    ];
+    let output = cli_in(&origin, &[&upload[..], args].concat(), directory.path()).await;
+    server.abort();
+    output
+}
+
 async fn cli(origin: &str, args: &[&str]) -> std::process::Output {
     let directory = tempfile::tempdir().unwrap();
     cli_in(origin, args, directory.path()).await

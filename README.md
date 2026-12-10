@@ -636,12 +636,15 @@ Upload reports your CI produced for an exact commit:
 ```sh
 proofline --org "$PROOFLINE_ORGANIZATION_ID" coverage upload \
   --repository-id "$PROOFLINE_REPOSITORY_ID" \
-  --commit "$TESTED_COMMIT_SHA" --report coverage/lcov.info --json
+  --commit "$TESTED_COMMIT_SHA" --report coverage/lcov.info \
+  --expect-format LCOV --json
 ```
 
 Set `PROOFLINE_TOKEN` to a repository-restricted token with `coverage:write`. The token holder needs current GitHub write access to the repository. Uploads accept LCOV, Cobertura XML, JaCoCo XML, and Go cover profiles. Repeat `--report` for up to 50 UTF-8 files with distinct report names, and the JSON body cannot exceed 30 MiB. Relative paths retain their directories, so `packages/a/lcov.info` and `packages/b/lcov.info` are distinct. Leading `./` is removed, relative paths cannot contain `..`, and absolute paths use only the file name.
 
 The command sends the exact 40-character lowercase SHA supplied by CI and does not resolve a branch or run tests. An identical upload returns the recorded report. Upload success records evidence; the server evaluates the coverage check separately.
+
+The output names the format Proofline read each report as, in `--report` order, and `--json` prints the receipt, whose `formats` field holds the same list. `--expect-format FORMAT` takes `LCOV`, `COBERTURA`, `JACOCO` or `GO_PROFILE` and can be repeated. When a report was read as a format outside that list, the command names each such report with its format and exits 3. The reports are already recorded by then; the check does not undo the upload. With `--json`, the receipt on stdout is unchanged and the mismatch goes to stderr.
 
 `proofline export reviews --from 2026-10-01T00:00:00Z --to 2026-10-25T00:00:00Z --format csv` writes one export page to stdout and requires `analytics:read`. The datasets are `reviews`, `findings`, `finding_outcomes`, `finding_validations`, and `spend`. The default format is NDJSON, while CSV repeats its header on every page. The settled horizon and optional next cursor go to stderr. Repeat with `--cursor` and the same window and `--group-by` to continue. A failed page exits nonzero; never treat partial output from several invocations as a complete export.
 

@@ -5,12 +5,14 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, bail};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
+use crate::Verdict;
 use crate::api::Api;
-use crate::model::{CoverageUploadRequest, UploadedReport};
+use crate::model::{CoverageUploadRequest, CoverageUploadResponse, UploadedReport};
+use crate::text::one_line;
 
 const MAX_BODY_BYTES: usize = 30 << 20;
 
@@ -33,9 +35,22 @@ pub(crate) struct UploadArgs {
     /// Repeat for up to 50 reports with distinct names.
     #[arg(long = "report", value_name = "FILE", required = true)]
     reports: Vec<PathBuf>,
+    /// Exit 3 unless Proofline read every report as one of these formats.
+    /// Repeat to allow several. The reports are recorded either way.
+    #[arg(long = "expect-format", value_name = "FORMAT")]
+    expected_formats: Vec<Format>,
     /// Print the recorded upload as JSON.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+#[value(rename_all = "SCREAMING_SNAKE_CASE")]
+enum Format {
+    Lcov,
+    Cobertura,
+    Jacoco,
+    GoProfile,
 }
 
 pub(crate) async fn request(args: &UploadArgs) -> anyhow::Result<CoverageUploadRequest> {
@@ -119,7 +134,7 @@ pub(crate) async fn upload(
     api: &Api,
     args: &UploadArgs,
     request: &CoverageUploadRequest,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Verdict> {
     let result = api
         .upload_coverage_reports(args.repository_id, request)
         .await?;
@@ -135,9 +150,75 @@ pub(crate) async fn upload(
             result.instrumented_lines,
             crate::text::terminal_safe(&result.tested_sha),
         )?;
+        for (report, format) in read_formats(request, &result) {
+            writeln!(
+                stdout,
+                "  {} read as {}",
+                one_line(&report.name),
+                read_as(format),
+            )?;
+        }
         if !result.created {
             writeln!(stdout, "These reports were already recorded.")?;
         }
     }
-    Ok(())
+    Ok(check_formats(request, &result, &args.expected_formats))
+}
+
+fn read_formats<'a>(
+    request: &'a CoverageUploadRequest,
+    result: &'a CoverageUploadResponse,
+) -> impl Iterator<Item = (&'a UploadedReport, Option<&'a str>)> {
+    request
+        .reports
+        .iter()
+        .enumerate()
+        .map(|(index, report)| (report, result.formats.get(index).map(String::as_str)))
+}
+
+fn read_as(format: Option<&str>) -> String {
+    format.map_or_else(|| "an unreported format".to_owned(), one_line)
+}
+
+fn check_formats(
+    request: &CoverageUploadRequest,
+    result: &CoverageUploadResponse,
+    expected: &[Format],
+) -> Verdict {
+    if expected.is_empty() {
+        return Verdict::Done;
+    }
+    let expected = expected.iter().copied().collect::<BTreeSet<_>>();
+    let names = expected
+        .iter()
+        .filter_map(ValueEnum::to_possible_value)
+        .map(|value| value.get_name().to_owned())
+        .collect::<Vec<_>>();
+    let wanted = match names.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
+    };
+    let mut mismatched = false;
+    for (report, format) in read_formats(request, result) {
+        if format
+            .and_then(|format| Format::from_str(format, false).ok())
+            .is_some_and(|format| expected.contains(&format))
+        {
+            continue;
+        }
+        mismatched = true;
+        crate::progress::say(&format!(
+            "{} was read as {}, not {wanted}.",
+            one_line(&report.name),
+            read_as(format),
+        ));
+    }
+    if !mismatched {
+        return Verdict::Done;
+    }
+    crate::progress::say(&format!(
+        "These reports are already recorded as coverage report {}; --expect-format only checks how they were read.",
+        result.report_id
+    ));
+    Verdict::UnexpectedFormat
 }
